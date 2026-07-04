@@ -1,15 +1,28 @@
 #!/bin/bash
-# npm-audit-check.sh
-# PostToolUse hook para Claude Code.
+# npm-audit-check.sh (v2)
+# PostToolUse hook para Claude Code (matcher: Bash|PowerShell).
 # Después de cualquier "npm install", corre "npm audit" y muestra un
 # resumen si hay vulnerabilidades conocidas (CVEs) en los paquetes.
 # Es informativo (el paquete ya se instaló), pero avisa de inmediato
 # para que decidas si desinstalarlo.
 
+source "$(dirname "${BASH_SOURCE[0]}")/scan-lib.sh"
+
 INPUT=$(cat)
-COMMAND=$(echo "$INPUT" | jq -r '.tool_input.command // empty')
+if [[ -z "$JQ_BIN" ]]; then
+  echo "⚠️  [npm] No encontré jq: no pude verificar si el comando fue un npm install." >&2
+  exit 0
+fi
+COMMAND=$(echo "$INPUT" | "$JQ_BIN" -r '.tool_input.command // empty')
 
 if [[ "$COMMAND" != *"npm install"* && "$COMMAND" != *"npm i "* ]]; then
+  exit 0
+fi
+
+resolve_npm
+if [[ -z "$NPM_BIN" ]]; then
+  echo "⚠️  [npm] Se detectó un npm install pero no encuentro npm en este entorno," >&2
+  echo "así que no pude correr npm audit. Si acabás de instalar Node, reiniciá Claude Code." >&2
   exit 0
 fi
 
@@ -19,7 +32,7 @@ if [[ ! -f "package.json" ]]; then
 fi
 
 echo "🔍 [npm] Verificando vulnerabilidades conocidas en dependencias..." >&2
-AUDIT_OUTPUT=$(npm audit --audit-level=high 2>&1)
+AUDIT_OUTPUT=$("$NPM_BIN" audit --audit-level=high 2>&1)
 echo "$AUDIT_OUTPUT" >&2
 
 if echo "$AUDIT_OUTPUT" | grep -qiE "found [1-9][0-9]* (high|critical)"; then

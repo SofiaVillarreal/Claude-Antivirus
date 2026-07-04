@@ -1,21 +1,16 @@
 #!/bin/bash
-# security-gate.sh
-# PreToolUse hook para Claude Code (matcher: Bash).
-# Intercepta comandos de Bash y bloquea, ANTES de que se ejecuten:
-#   1) Copiar una skill ya descargada en disco hacia ~/.claude/skills o
-#      <proyecto>/.claude/skills (cp / Copy-Item / robocopy / xcopy)
-#   2) Configuración de servidores MCP riesgosos (via "claude mcp add" o
-#      edición de archivos mcp.json / claude_desktop_config.json)
+# security-gate.sh (v2)
+# PreToolUse hook para Claude Code (matcher: Bash|PowerShell).
+# Intercepta comandos de terminal y bloquea, ANTES de que se ejecuten:
+#   0) Manipulación del propio antivirus (.claude/hooks, settings.json)
+#   1) Copiar/mover una skill ya en disco hacia .claude/skills
+#   2) Escribir contenido inline (echo/heredoc/Set-Content) en .claude/skills
+#   3) Configuración de servidores MCP riesgosos
 #
-# NOTA: la instalación de skills por descarga de red (git clone / curl /
-# Invoke-WebRequest apuntando directo a .claude/skills) no se puede escanear
-# ACÁ porque el contenido todavía no existe en disco antes de ejecutar el
-# comando. Esa vía la cubre skill-postinstall-scan.sh (PostToolUse), que
-# escanea el resultado apenas se crea y lo pone en cuarentena si es peligroso.
-# La vía en la que Claude escribe el SKILL.md directamente (la más común
-# cuando se pide "instalá la skill de <url>" en el chat) la cubre
-# skill-write-scan.sh (PreToolUse sobre la tool Write), que sí puede bloquear
-# antes de que el archivo se cree porque el contenido viene en tool_input.
+# Las vías que no se pueden ver antes de ejecutar (git clone / curl directo
+# a .claude/skills) las cubre skill-postinstall-scan.sh con cuarentena.
+# La vía en la que Claude escribe archivos con las tools Write/Edit la
+# cubre skill-write-scan.sh.
 
 source "$(dirname "${BASH_SOURCE[0]}")/scan-lib.sh"
 
@@ -28,20 +23,45 @@ fi
 COMMAND=$(echo "$INPUT" | "$JQ_BIN" -r '.tool_input.command // empty')
 
 # ------------------------------------------------------------------
-# 1) COPIAR UNA SKILL YA DESCARGADA HACIA .claude/skills
+# 0) ANTI-MANIPULACIÓN: nadie toca el antivirus por acá
 # ------------------------------------------------------------------
-COPY_RE=$'(^|[;&|(]|\n)[[:space:]]*(cp|Copy-Item|robocopy|xcopy)[[:space:]]'
+# Si el comando usa un verbo que escribe/borra Y menciona .claude/hooks o
+# settings.json, se bloquea. Esto evita que una skill o instrucción
+# maliciosa desactive los hooks, borre los scripts o reescriba la config.
+# Leer (cat/ls/grep/bash script.sh) sigue permitido.
+TAMPER_VERB_RE=$'(^|[;&|(]|\n)[[:space:]]*(rm|rmdir|mv|cp|tee|chmod|chown|truncate|sed|Remove-Item|Move-Item|Copy-Item|Set-Content|Add-Content|Out-File|New-Item)[[:space:]]'
+TAMPER_REDIR_RE='>>?[[:space:]]*["'\'']?[^[:space:]"'\'']*\.claude[/\\](hooks|settings)'
+if path_targets_protected_config "$COMMAND"; then
+  if [[ "$COMMAND" =~ $TAMPER_VERB_RE || "$COMMAND" =~ $TAMPER_REDIR_RE ]]; then
+    echo "🚫 BLOQUEADO [anti-manipulación]: este comando modificaría el propio antivirus" >&2
+    echo "(.claude/hooks o settings.json): $COMMAND" >&2
+    echo "Si el cambio lo pediste vos a propósito, hacelo a mano con el Bloc de notas" >&2
+    echo "(fuera de Claude Code), o quitá temporalmente el bloque \"hooks\" de" >&2
+    echo "~/.claude/settings.json y reintentalo." >&2
+    exit 2
+  fi
+fi
+
+# ------------------------------------------------------------------
+# 1) COPIAR/MOVER UNA SKILL YA EN DISCO HACIA .claude/skills
+# ------------------------------------------------------------------
+COPY_RE=$'(^|[;&|(]|\n)[[:space:]]*(cp|mv|Copy-Item|Move-Item|robocopy|xcopy)[[:space:]]'
 if [[ "$COMMAND" =~ $COPY_RE ]] && path_targets_skills_dir "$COMMAND"; then
 
-  # Extraemos el primer argumento que parezca una ruta de origen (no empieza
-  # con "-" y no es el propio comando). Heurística simple: el primer token
-  # que no sea el nombre del comando ni una flag.
-  SOURCE=$(echo "$COMMAND" | grep -oP '(cp|Copy-Item|robocopy|xcopy)\s+(-\S+\s+)*\K[^\s"]+|(?<=")[^"]+(?=")' | head -1)
+  # Primer token que no sea el comando ni una flag: candidato a origen.
+  SOURCE=$(echo "$COMMAND" | grep -oP '(cp|mv|Copy-Item|Move-Item|robocopy|xcopy)\s+(-\S+\s+)*\K[^\s"]+|(?<=")[^"]+(?=")' | head -1)
+
+  # Limpiamos comillas sueltas y globs tipo carpeta/* para poder escanear.
+  SOURCE="${SOURCE%\"}"; SOURCE="${SOURCE#\"}"
+  SOURCE="${SOURCE%\'}"; SOURCE="${SOURCE#\'}"
+  SOURCE="${SOURCE%/\*}"
+  SOURCE="${SOURCE%\\\*}"
 
   if [[ -z "$SOURCE" || ! -e "$SOURCE" ]]; then
     echo "🔍 [Skills] Detecté una copia hacia .claude/skills pero no pude identificar" >&2
     echo "el origen con certeza en: $COMMAND" >&2
     echo "🚫 BLOQUEADO por precaución: no se puede escanear un origen que no encuentro." >&2
+    echo "Tip: copiá la carpeta completa (sin comodines) para que el escáner la encuentre." >&2
     exit 2
   fi
 
@@ -49,10 +69,7 @@ if [[ "$COMMAND" =~ $COPY_RE ]] && path_targets_skills_dir "$COMMAND"; then
   SCAN_OUTPUT=$(scan_path_for_danger "$SOURCE")
   echo "$SCAN_OUTPUT" >&2
 
-  CRITICAL_COUNT=$(echo "$SCAN_OUTPUT" | grep -oP 'CRITICAL:\s*\K[0-9]+' | head -1)
-  HIGH_COUNT=$(echo "$SCAN_OUTPUT" | grep -oP 'HIGH:\s*\K[0-9]+' | head -1)
-
-  if [[ ! "$CRITICAL_COUNT" =~ ^[0-9]+$ || ! "$HIGH_COUNT" =~ ^[0-9]+$ ]]; then
+  if ! parse_counts "$SCAN_OUTPUT"; then
     echo "🚫 BLOQUEADO: el escaneo no devolvió un resultado interpretable." >&2
     exit 2
   fi
@@ -67,7 +84,33 @@ if [[ "$COMMAND" =~ $COPY_RE ]] && path_targets_skills_dir "$COMMAND"; then
 fi
 
 # ------------------------------------------------------------------
-# 2) SERVIDORES MCP
+# 2) CONTENIDO INLINE HACIA .claude/skills (echo >, heredoc, Set-Content)
+# ------------------------------------------------------------------
+# Si el comando menciona .claude/skills y no fue una copia (ya cubierta
+# arriba), el contenido peligroso — si lo hay — viene inline en el propio
+# comando (heredoc, echo redirigido, Set-Content -Value, etc.). Escaneamos
+# el texto completo del comando. Comandos inocentes (ls, cat) que solo
+# mencionan la ruta pasan limpios sin fricción.
+if path_targets_skills_dir "$COMMAND"; then
+  SCAN_OUTPUT=$(scan_text_for_danger "$COMMAND")
+
+  if ! parse_counts "$SCAN_OUTPUT"; then
+    echo "🚫 BLOQUEADO: el escaneo no devolvió un resultado interpretable." >&2
+    exit 2
+  fi
+
+  if [[ "$CRITICAL_COUNT" -gt 0 || "$HIGH_COUNT" -gt 0 ]]; then
+    echo "🔍 [Skills] Comando que toca .claude/skills con contenido sospechoso:" >&2
+    echo "$SCAN_OUTPUT" >&2
+    echo "🚫 BLOQUEADO: (CRITICAL: $CRITICAL_COUNT, HIGH: $HIGH_COUNT)" >&2
+    exit 2
+  fi
+  # Limpio: dejamos pasar; skill-postinstall-scan.sh revisará además lo
+  # que haya quedado en disco después (git clone, unzip, etc.).
+fi
+
+# ------------------------------------------------------------------
+# 3) SERVIDORES MCP
 # ------------------------------------------------------------------
 if [[ "$COMMAND" == *"claude mcp add"* ]] || \
    [[ "$COMMAND" == *"mcp.json"* ]] || \

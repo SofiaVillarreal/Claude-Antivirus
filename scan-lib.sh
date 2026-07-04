@@ -1,7 +1,8 @@
 #!/bin/bash
-# scan-lib.sh
-# Biblioteca compartida de escaneo heurístico, usada por security-gate.sh,
-# skill-write-scan.sh y skill-postinstall-scan.sh.
+# scan-lib.sh (v2)
+# Biblioteca compartida de escaneo heurístico y helpers, usada por
+# security-gate.sh, skill-write-scan.sh, skill-postinstall-scan.sh y
+# npm-audit-check.sh.
 #
 # IMPORTANTE (límite honesto): esto es un grep de patrones conocidos, no un
 # sandbox que ejecuta el código. Código bien ofuscado puede pasar sin ser
@@ -12,7 +13,7 @@
 # (como el que lanza estos hooks) puede tener cacheado un PATH viejo de
 # antes de la instalación. Sin esto, "jq: command not found" hace que
 # $COMMAND/$CONTENT queden vacíos y el hook entero pase de largo en
-# silencio: era el bug más grave, más que el de "skill-install".
+# silencio.
 resolve_jq() {
   if command -v jq >/dev/null 2>&1; then
     JQ_BIN="jq"
@@ -35,24 +36,66 @@ resolve_jq() {
 }
 resolve_jq
 
+# resolve_npm: mismo problema potencial que jq.
+resolve_npm() {
+  if command -v npm >/dev/null 2>&1; then
+    NPM_BIN="npm"
+    return 0
+  fi
+  local candidate
+  for candidate in \
+    "/c/Program Files/nodejs/npm.cmd" \
+    "C:/Program Files/nodejs/npm.cmd" \
+    "/c/ProgramData/chocolatey/bin/npm.exe"
+  do
+    if [[ -x "$candidate" ]]; then
+      NPM_BIN="$candidate"
+      return 0
+    fi
+  done
+  NPM_BIN=""
+  return 1
+}
+
 CRITICAL_PATTERNS=(
+  # descargar y ejecutar en un solo paso (Linux/Git Bash)
   '(curl|wget)[^\n|]*\|[[:space:]]*(sudo[[:space:]]+)?(ba)?sh\b'
   'base64[[:space:]]+-d[^\n]*\|[[:space:]]*(ba)?sh\b'
+  # descargar y ejecutar (Windows/PowerShell)
+  'DownloadString[^\n]*Invoke-Expression'
+  'Invoke-Expression[^\n]*(DownloadString|Invoke-WebRequest|Invoke-RestMethod|iwr\b|irm\b)'
+  '(iwr|irm)\b[^\n]*\|[^\n]*(iex\b|Invoke-Expression)'
+  'certutil[^\n]*-urlcache'
+  '-EncodedCommand|[[:space:]]-enc[[:space:]]'
+  # destrucción / sabotaje
   'rm[[:space:]]+-rf[[:space:]]+("?(~|/|\$HOME)"?)([[:space:]]|$)'
+  'Set-MpPreference'
+  'Add-MpPreference[^\n]*Exclusion'
+  # reverse shells
   '/dev/tcp/'
   '\bnc\b[^\n]*-e[[:space:]]'
+  # robo de credenciales
   '\.ssh/id_rsa\b'
   '\.aws/credentials\b'
   '\.claude[/\\]\.credentials\.json'
+  # ejecución de contenido decodificado
   'eval\([[:space:]]*(atob|Buffer\.from)\('
+  'FromBase64String[^\n]*(Invoke-Expression|iex\b)'
 )
 
 HIGH_PATTERNS=(
   '\bsudo\b'
   'chmod[[:space:]]+777'
   'curl[^\n]*-X[[:space:]]*POST[^\n]*\$\('
+  'Invoke-(WebRequest|RestMethod)[^\n]*-Method[[:space:]]+Post'
   '[A-Za-z0-9+/]{200,}={0,2}'
   '\beval\('
+  '\bInvoke-Expression\b|\biex\b'
+  'DownloadString|DownloadFile'
+  'FromBase64String'
+  # persistencia (arranque automático / tareas programadas)
+  'reg(\.exe)?[[:space:]]+add[^\n]*(\\|/)Run\b'
+  'schtasks[^\n]*/create'
 )
 
 # scan_text_for_danger <texto>
@@ -81,22 +124,40 @@ scan_text_for_danger() {
   fi
 }
 
-# scan_path_for_danger <directorio>
-# Concatena los archivos de texto del árbol y los pasa por scan_text_for_danger.
+# scan_path_for_danger <directorio-o-archivo>
 scan_path_for_danger() {
-  local dir="$1"
+  local target="$1"
   local combined
-  combined=$(find "$dir" -type f \( \
+  combined=$(find "$target" -type f \( \
       -iname "*.sh" -o -iname "*.md" -o -iname "*.js" -o -iname "*.ts" \
-      -o -iname "*.py" -o -iname "*.json" -o -iname "*.ps1" -o -iname "*.yaml" \
-      -o -iname "*.yml" -o -iname "*.mjs" -o -iname "*.cjs" \
+      -o -iname "*.py" -o -iname "*.json" -o -iname "*.ps1" -o -iname "*.psm1" \
+      -o -iname "*.yaml" -o -iname "*.yml" -o -iname "*.mjs" -o -iname "*.cjs" \
+      -o -iname "*.bat" -o -iname "*.cmd" -o -iname "*.vbs" -o -iname "*.txt" \
+      -o -iname "*.html" \
     \) -exec cat {} + 2>/dev/null)
   scan_text_for_danger "$combined"
 }
 
-# path_targets_skills_dir <ruta>
-# True si la ruta (con / o \) contiene un segmento .claude/skills o .claude\skills.
+# path_targets_skills_dir <ruta o texto>
+# True si contiene un segmento .claude/skills (con / o \).
 path_targets_skills_dir() {
-  local path="$1"
-  [[ "$path" =~ [/\\]\.claude[/\\]skills([/\\]|$) ]]
+  [[ "$1" =~ [/\\]\.claude[/\\]skills([/\\]|$) ]]
+}
+
+# path_targets_protected_config <ruta o texto>
+# True si contiene rutas del propio antivirus: .claude/hooks o los
+# settings.json de Claude Code. Es la base de la protección
+# anti-manipulación (que una skill maliciosa no pueda desactivar esto).
+path_targets_protected_config() {
+  [[ "$1" =~ [/\\]\.claude[/\\]hooks([/\\]|[[:space:]\"\']|$) ]] && return 0
+  [[ "$1" =~ [/\\]\.claude[/\\]settings(\.local)?\.json ]] && return 0
+  return 1
+}
+
+# parse_counts <salida-de-scan>
+# Setea CRITICAL_COUNT y HIGH_COUNT; devuelve 1 si no son numéricos.
+parse_counts() {
+  CRITICAL_COUNT=$(echo "$1" | grep -oP 'CRITICAL:\s*\K[0-9]+' | head -1)
+  HIGH_COUNT=$(echo "$1" | grep -oP 'HIGH:\s*\K[0-9]+' | head -1)
+  [[ "$CRITICAL_COUNT" =~ ^[0-9]+$ && "$HIGH_COUNT" =~ ^[0-9]+$ ]]
 }
