@@ -48,8 +48,14 @@ fi
 COPY_RE=$'(^|[;&|(]|\n)[[:space:]]*(cp|mv|Copy-Item|Move-Item|robocopy|xcopy)[[:space:]]'
 if [[ "$COMMAND" =~ $COPY_RE ]] && path_targets_skills_dir "$COMMAND"; then
 
-  # Primer token que no sea el comando ni una flag: candidato a origen.
-  SOURCE=$(echo "$COMMAND" | grep -oP '(cp|mv|Copy-Item|Move-Item|robocopy|xcopy)\s+(-\S+\s+)*\K[^\s"]+|(?<=")[^"]+(?=")' | head -1)
+  # Token que sigue inmediatamente al verbo de copia (y sus flags), sea
+  # entre comillas o suelto. El \K va DESPUÉS del nombre del comando para
+  # anclar la búsqueda ahí y no confundirse con otras rutas entre comillas
+  # que pueda haber antes en el comando (ej. una asignación de variable en
+  # una línea previa de un comando multilínea, que es un falso positivo
+  # real que vimos: agarraba la primera ruta entre comillas de TODO el
+  # comando en vez de la del argumento de cp).
+  SOURCE=$(echo "$COMMAND" | grep -ozP '(cp|mv|Copy-Item|Move-Item|robocopy|xcopy)[[:space:]]+(-\S+[[:space:]]+)*\K("[^"]+"|'"'"'[^'"'"']+'"'"'|[^[:space:]"'"'"']+)' | tr -d '\0' | head -1)
 
   # Limpiamos comillas sueltas y globs tipo carpeta/* para poder escanear.
   SOURCE="${SOURCE%\"}"; SOURCE="${SOURCE#\"}"
