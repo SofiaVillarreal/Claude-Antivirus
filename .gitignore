@@ -1,0 +1,22 @@
+# Nunca subir claves, tokens o credenciales, sea cual sea el nombre que le
+# pongas por accidente.
+.env
+.env.*
+*.key
+*.pem
+*.pfx
+*credential*
+*credentials*
+*secret*
+*token*
+*.claude/.credentials.json
+
+# Carpeta de cuarentena del antivirus (por si alguna vez se prueba algo
+# localmente en esta misma carpeta en vez de en ~/.claude/quarantine).
+quarantine/
+
+# Basura típica de Windows / editores.
+Thumbs.db
+desktop.ini
+*.log
+.vscode/
