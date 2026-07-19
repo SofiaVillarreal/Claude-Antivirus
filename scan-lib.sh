@@ -1,5 +1,5 @@
 #!/bin/bash
-# scan-lib.sh (v2)
+# scan-lib.sh (v3)
 # Biblioteca compartida de escaneo heurístico y helpers, usada por
 # security-gate.sh, skill-write-scan.sh, skill-postinstall-scan.sh y
 # npm-audit-check.sh.
@@ -125,10 +125,14 @@ scan_text_for_danger() {
 }
 
 # scan_path_for_danger <directorio-o-archivo>
+# find -L: sigue symlinks. Las skills instaladas con el CLI de skills
+# (`npx skills add`) son symlinks en ~/.claude/skills que apuntan a
+# ~/.agents/skills; sin -L un symlink se recorre vacío y el escaneo daría
+# "limpio" sin haber mirado un solo archivo.
 scan_path_for_danger() {
   local target="$1"
   local combined
-  combined=$(find "$target" -type f \( \
+  combined=$(find -L "$target" -type f \( \
       -iname "*.sh" -o -iname "*.md" -o -iname "*.js" -o -iname "*.ts" \
       -o -iname "*.py" -o -iname "*.json" -o -iname "*.ps1" -o -iname "*.psm1" \
       -o -iname "*.yaml" -o -iname "*.yml" -o -iname "*.mjs" -o -iname "*.cjs" \
@@ -139,9 +143,26 @@ scan_path_for_danger() {
 }
 
 # path_targets_skills_dir <ruta o texto>
-# True si contiene un segmento .claude/skills (con / o \).
+# True si contiene un segmento .claude/skills o .agents/skills (con / o \).
+# .agents/skills es donde instala de verdad el CLI de skills
+# (`npx skills add`), que después symlinkea cada skill desde .claude/skills.
+# El segmento puede terminar en separador de ruta, espacio, comillas o fin
+# de string (antes solo / \ o fin: `cd ~/.claude/skills && ...` se escapaba).
 path_targets_skills_dir() {
-  [[ "$1" =~ [/\\]\.claude[/\\]skills([/\\]|$) ]]
+  [[ "$1" =~ [/\\]\.claude[/\\]skills([/\\]|[[:space:]\"\']|$) ]] && return 0
+  [[ "$1" =~ [/\\]\.agents[/\\]skills([/\\]|[[:space:]\"\']|$) ]] && return 0
+  return 1
+}
+
+# command_is_skills_cli <texto>
+# True si el comando invoca el CLI de skills (npx/bunx/pnpm dlx/yarn dlx
+# skills, o `skills` instalado global) con un verbo que instala o actualiza.
+# Ese CLI no menciona ninguna ruta en el comando: instala en ~/.agents/skills
+# y symlinkea desde ~/.claude/skills, así que la detección por ruta nunca lo
+# ve — hay que detectar el comando en sí.
+SKILLS_CLI_RE=$'(^|[;&|(]|\n)[[:space:]]*((npx|bunx)[[:space:]]+(-y[[:space:]]+|--yes[[:space:]]+)*|pnpm[[:space:]]+dlx[[:space:]]+|yarn[[:space:]]+dlx[[:space:]]+)?skills(@[^[:space:]]+)?[[:space:]]+(add|install|update|upgrade)([[:space:]]|$)'
+command_is_skills_cli() {
+  [[ "$1" =~ $SKILLS_CLI_RE ]]
 }
 
 # path_targets_protected_config <ruta o texto>

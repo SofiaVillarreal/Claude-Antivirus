@@ -5,10 +5,11 @@ Esto pone estas capas de protección automática en Claude Code:
 | Capa | Qué cubre | Cómo escanea | ¿Qué hace? |
 |---|---|---|---|
 | 0. Anti-manipulación | Cualquier intento (por terminal o por las tools de archivos de Claude) de modificar/borrar los hooks del antivirus o los `settings.json` | Detección de verbos de escritura + rutas protegidas | Bloquea antes de ejecutar |
-| 1a. Skills (Write/Edit) | Claude escribe o edita archivos de una skill dentro de `.claude/skills` (el caso típico de "instalá la skill de \<URL\>" en el chat) | Escaneo heurístico propio (`scan-lib.sh`) sobre el contenido | Bloquea antes de escribir |
-| 1b. Skills (copia/movida local) | `cp` / `mv` / `Copy-Item` / `Move-Item` / `robocopy` / `xcopy` hacia `.claude/skills` | Mismo escaneo, sobre el origen | Bloquea antes de copiar |
-| 1c. Skills (contenido inline) | `echo ... >`, heredocs, `Set-Content` con el contenido dentro del propio comando, apuntando a `.claude/skills` | Escanea el texto del comando | Bloquea antes de ejecutar |
-| 1d. Skills (descarga/extracción) | `git clone` / `curl` / `wget` / `iwr` / `tar` / `unzip` / `Expand-Archive` directo a `.claude/skills` | Mismo escaneo, DESPUÉS (no hay forma de ver el contenido antes) | CUARENTENA: mueve la carpeta a `~/.claude/quarantine` (reversible, no borra) |
+| 1a. Skills (Write/Edit) | Claude escribe o edita archivos de una skill dentro de `.claude/skills` o `.agents/skills` (el caso típico de "instalá la skill de \<URL\>" en el chat) | Escaneo heurístico propio (`scan-lib.sh`) sobre el contenido | Bloquea antes de escribir |
+| 1b. Skills (copia/movida local) | `cp` / `mv` / `Copy-Item` / `Move-Item` / `robocopy` / `xcopy` hacia `.claude/skills` o `.agents/skills` | Mismo escaneo, sobre el origen | Bloquea antes de copiar |
+| 1c. Skills (contenido inline) | `echo ... >`, heredocs, `Set-Content` con el contenido dentro del propio comando, apuntando a `.claude/skills` o `.agents/skills` | Escanea el texto del comando | Bloquea antes de ejecutar |
+| 1d. Skills (descarga/extracción) | `git clone` / `curl` / `wget` / `iwr` / `tar` / `unzip` / `Expand-Archive` directo a `.claude/skills` o `.agents/skills` | Mismo escaneo, DESPUÉS (no hay forma de ver el contenido antes) | CUARENTENA: mueve la carpeta a `~/.claude/quarantine` (reversible, no borra) |
+| 1e. Skills (CLI de skills) | `npx skills add` / `npx skills update` (y variantes bunx / pnpm dlx / yarn dlx), que instalan en `~/.agents/skills` y symlinkean desde `~/.claude/skills` sin mencionar rutas en el comando | Detecta el comando en sí y escanea DESPUÉS todas las carpetas de skills tocadas en la última hora — una actualización se re-escanea completa, igual que una instalación nueva | CUARENTENA (y elimina el symlink que apuntaba a la carpeta movida) |
 | 2. MCP servers | `claude mcp add` o edición de `mcp.json` / `claude_desktop_config.json` | mcpsec (vía npx) | Bloquea antes de configurar |
 | 3. Paquetes npm | `npm install` / `npm i` | `npm audit` (viene con npm) | No bloquea (ya se instaló), pero avisa fuerte apenas termina |
 
@@ -32,6 +33,20 @@ instalados; si no están, el hook avisa y no hace nada.
   persistencia por registro/schtasks), cuarentena reversible en vez de
   borrado, y una red de seguridad que escanea todas las skills instaladas
   cuando no se puede aislar el destino de un comando.
+- **2026-07-19 (v3, cobertura de `.agents/skills` y del CLI de skills):**
+  las skills instaladas con `npx skills add/update` van a `~/.agents/skills`
+  (con symlinks desde `~/.claude/skills`) y el comando no menciona ninguna
+  ruta, así que NADA de lo anterior las escaneaba. Ahora: (1) todas las
+  capas 1a–1d vigilan también `.agents/skills`; (2) el post-instalación
+  detecta el comando del CLI en sí y barre las carpetas de skills tocadas
+  en la última hora — con lo que una ACTUALIZACIÓN se re-escanea completa,
+  igual que una instalación nueva; (3) el escaneo sigue symlinks
+  (`find -L`; antes un symlink se recorría vacío y daba "limpio"); (4) la
+  cuarentena mueve la carpeta REAL apuntada por el symlink (mover solo el
+  link dejaba el malware intacto) y desengancha los symlinks que apuntaban
+  ahí; (5) la red de seguridad ya no re-escanea TODAS las skills (que podía
+  mandar a cuarentena skills viejas por falsos positivos) sino solo las
+  recién tocadas, y avisa fuerte si un add/update no dejó nada escaneable.
 
 ## Requisitos previos
 
@@ -104,9 +119,12 @@ legítimamente:
 
 ## Cuarentena
 
-Las skills detectadas como peligrosas después de una descarga directa no
-se borran: se mueven a `~/.claude/quarantine/<nombre>-<fecha>`. Ahí no se
-cargan nunca (las skills solo se leen desde `.claude/skills`). Si creés
+Las skills detectadas como peligrosas después de una descarga o de un
+`npx skills add/update` no se borran: se mueven a
+`~/.claude/quarantine/<nombre>-<fecha>`. Ahí no se cargan nunca (las
+skills solo se leen desde `.claude/skills`, y el symlink que apuntaba a la
+carpeta movida se elimina). Si la skill era un symlink hacia
+`~/.agents/skills`, a cuarentena va la carpeta real, no el link. Si creés
 que fue un falso positivo, revisá los archivos a mano antes de moverla de
 vuelta.
 
